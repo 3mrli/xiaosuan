@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import {
   ArrowRight,
@@ -22,19 +22,66 @@ import {
 
 type Range = 20 | 50 | 100
 type Mode = '混合运算' | '加法强化' | '减法强化'
-type Question = { expression: string; answer: number; difficulty: string }
-type AnswerKey = { answers: number[]; page: number; range: number }
+type QuestionType = 'neighbors' | 'equations' | 'patterns' | 'maximum' | 'minimum' | 'mixed'
+type Question = { expression: string; answer: number; difficulty: string; section?: QuestionType; complete?: boolean; prompt?: string }
+type AnswerKey = { answers: number[]; page: number; range: number; layout: 'grid' | 'sequence' }
+type WorksheetSection = { type: QuestionType; title: string; questions: Question[] }
+type WorksheetPage = { sections: WorksheetSection[]; questions: Question[] }
+type WorksheetPageEntry = { page: WorksheetPage; pageIndex: number; worksheetNumber: number; worksheetPageNumber: number }
 
 const QUESTIONS_PER_PAGE = 60
 const QUESTIONS_PER_COLUMN = 20
-const PAGE_OPTIONS = [1, 3, 5, 10] as const
+const PRINT_ROWS_PER_PAGE = 20
+const PRINT_ROW_HEIGHT_MM = 205 / PRINT_ROWS_PER_PAGE
+const PRINT_VERTICAL_SHIFT_MM = PRINT_ROW_HEIGHT_MM
+const PRINT_CONTENT_TOP_MM = 43.3 - PRINT_VERTICAL_SHIFT_MM
+const PRINT_CONTENT_HEIGHT_MM = 225
+const PRINT_CONTENT_ROWS_PER_PAGE = PRINT_CONTENT_HEIGHT_MM / PRINT_ROW_HEIGHT_MM
+const PRINT_SECTION_TITLE_MM = 6
+const PRINT_SECTION_MARGIN_MM = PRINT_ROW_HEIGHT_MM * 0.2
+const PRINT_SECTION_HEADING_MM = PRINT_SECTION_TITLE_MM + PRINT_SECTION_MARGIN_MM * 2
+const PRINT_SECTION_HEADING_ROWS = PRINT_SECTION_HEADING_MM / PRINT_ROW_HEIGHT_MM
+const ANSWER_BLANK_TOKEN = '( )'
+const PREVIEW_PAGE_WIDTH_PX = (200 * 96) / 25.4
+const PREVIEW_PAGE_HEIGHT_PX = (277 * 96) / 25.4
+const QUESTION_TYPES: { id: QuestionType; title: string; defaultCount: number }[] = [
+  { id: 'neighbors', title: '20以内数的顺序与相邻数', defaultCount: 6 },
+  { id: 'equations', title: '20以内数加、减法等式填写', defaultCount: 18 },
+  { id: 'patterns', title: '20以内数列找规律', defaultCount: 9 },
+  { id: 'maximum', title: '填最大数', defaultCount: 9 },
+  { id: 'minimum', title: '填最小数', defaultCount: 9 },
+  { id: 'mixed', title: '连加连减混合', defaultCount: 0 },
+]
+const SECTION_NUMERALS: Record<QuestionType, string> = {
+  neighbors: '一',
+  equations: '二',
+  patterns: '三',
+  maximum: '四',
+  minimum: '五',
+  mixed: '六',
+}
+const INITIAL_QUESTION_COUNTS = Object.fromEntries(QUESTION_TYPES.map(({ id, defaultCount }) => [id, defaultCount])) as Record<QuestionType, number>
+const MAX_QUESTIONS = 600
+const MAX_WORKSHEETS = 10
 
-function makeAnswerUrl(answers: number[], page: number, range: Range): string {
+function getQuestionTypeTitle(type: QuestionType, range: Range): string {
+  const title = QUESTION_TYPES.find((item) => item.id === type)?.title ?? ''
+  return type === 'neighbors' || type === 'equations' || type === 'patterns'
+    ? title.replace('20以内', `${range}以内`)
+    : title
+}
+
+function getSectionTitle(type: QuestionType, range: Range): string {
+  return `${SECTION_NUMERALS[type]}、${getQuestionTypeTitle(type, range)}`
+}
+
+function makeAnswerUrl(answers: number[], page: number, range: Range, layout: AnswerKey['layout'] = 'grid'): string {
   const url = new URL(window.location.href)
   url.hash = new URLSearchParams({
     answers: answers.map((answer) => answer.toString(36)).join('.'),
     page: String(page),
     range: String(range),
+    layout,
   }).toString()
   return url.toString()
 }
@@ -44,8 +91,21 @@ function readAnswerKey(): AnswerKey | null {
   const answers = params.get('answers')?.split('.').map((value) => Number.parseInt(value, 36))
   const page = Number(params.get('page'))
   const range = Number(params.get('range'))
-  if (!answers || answers.length !== QUESTIONS_PER_PAGE || answers.some(Number.isNaN) || !Number.isInteger(page) || page < 1 || ![20, 50, 100].includes(range)) return null
-  return { answers, page, range }
+  const layout = params.get('layout') === 'sequence' ? 'sequence' : 'grid'
+  if (!answers || answers.length < 1 || answers.length > MAX_QUESTIONS || answers.some(Number.isNaN) || !Number.isInteger(page) || page < 1 || ![20, 50, 100].includes(range)) return null
+  return { answers, page, range, layout }
+}
+
+function formatQuestion(question: Question): string {
+  return question.complete ? question.expression : `${question.expression} =`
+}
+
+function getQuestionParts(question: Question): string[] {
+  return formatQuestion(question).split(ANSWER_BLANK_TOKEN)
+}
+
+function WorksheetQuestionText({ question }: { question: Question }) {
+  return <>{getQuestionParts(question).map((part, index) => <Fragment key={index}>{index > 0 && <span className="print-answer-blank">(<span aria-hidden="true" />)</span>}{part}</Fragment>)}</>
 }
 
 function AnswerQr({ url }: { url: string }) {
@@ -56,6 +116,60 @@ function AnswerQr({ url }: { url: string }) {
   }, [url])
 
   return <canvas ref={canvasRef} aria-label="扫码查看本页答案" />
+}
+
+function WorksheetPageView({ page, pageIndex, range, previewScale, worksheetNumber, worksheetPageNumber, worksheetCount }: { page: WorksheetPage; pageIndex: number; range: Range; previewScale?: number; worksheetNumber: number; worksheetPageNumber: number; worksheetCount: number }) {
+  const isPreview = previewScale !== undefined
+  const questionsPerColumn = Math.ceil(page.questions.length / 3)
+  const answerUrl = makeAnswerUrl(page.questions.map((question) => question.answer), pageIndex + 1, range, page.sections.length ? 'sequence' : 'grid')
+  const sectionStartIndices: number[] = []
+  let questionOffset = 0
+  page.sections.forEach((section) => {
+    sectionStartIndices.push(questionOffset)
+    questionOffset += section.questions.length
+  })
+
+  return (
+    <article className={`print-page${isPreview ? ' worksheet-preview-page' : ''}`} style={isPreview ? { transform: `scale(${previewScale})` } : undefined}>
+      <div className="print-qr"><AnswerQr url={answerUrl} /><span>扫码查看答案</span></div>
+      <header className="print-header">
+        <h1>{page.sections.length ? `${range}以内数学练习卷` : `${range}以内的连加连减混合`}</h1>
+        <p><span className="print-field">姓名<i /></span><span className="print-field">日期<i /></span><span className="print-field">用时<i /></span><span className="print-field">成绩<i /></span></p>
+      </header>
+      {page.sections.length ? (
+        <div className="print-columns print-section-layout">
+          {page.sections.map((section, sectionIndex) => (
+            <section className="print-section" key={`${section.type}-${sectionIndex}`}>
+              <h2>{section.title}</h2>
+              <div className="print-section-questions">
+                {section.questions.map((question, index) => (
+                  <div key={`${question.expression}-${index}`}>
+                    <small>{sectionStartIndices[sectionIndex] + index + 1}.</small>
+                    <strong>{question.prompt && <span className="print-section-question-prompt">{question.prompt}</span>}<WorksheetQuestionText question={question} /></strong>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
+      ) : (
+        <div className="print-columns">
+          {Array.from({ length: 3 }, (_, columnIndex) => (
+            <div className="print-column" key={columnIndex}>
+              {page.questions.slice(columnIndex * questionsPerColumn, (columnIndex + 1) * questionsPerColumn).map((question, index) => (
+                <div key={`${question.expression}-${columnIndex}-${index}`}>
+                  <small>{index * 3 + columnIndex + 1}.</small>
+                  <strong><WorksheetQuestionText question={question} /></strong>
+                  <em />
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+      <footer><span>微信搜索「魔力娃口算」，在线口算学习训练，下载打印</span><strong>{worksheetCount > 1 ? `第${worksheetNumber}套 · 第${worksheetPageNumber}页` : `第${pageIndex + 1}页`}</strong></footer>
+    </article>
+  )
 }
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -112,7 +226,7 @@ function createPdf(images: Uint8Array[], width: number, height: number): Blob {
   return new Blob(chunks as BlobPart[], { type: 'application/pdf' })
 }
 
-async function createWorksheetPdf(questions: Question[], range: Range): Promise<Blob> {
+async function createWorksheetPdf(pageEntries: WorksheetPageEntry[], range: Range, worksheetCount: number): Promise<Blob> {
   await document.fonts.ready
   const renderScale = 2
   const pageWidth = 794
@@ -120,14 +234,13 @@ async function createWorksheetPdf(questions: Question[], range: Range): Promise<
   const canvasWidth = pageWidth * renderScale
   const canvasHeight = pageHeight * renderScale
   const pixelsPerMm = 3.78
-  const images = await Promise.all(Array.from({ length: Math.ceil(questions.length / QUESTIONS_PER_PAGE) }, async (_, pageIndex) => {
+  const images = await Promise.all(pageEntries.map(async ({ page, pageIndex, worksheetNumber, worksheetPageNumber }) => {
     const canvas = document.createElement('canvas')
     canvas.width = canvasWidth
     canvas.height = canvasHeight
     const context = canvas.getContext('2d')!
     context.scale(renderScale, renderScale)
-    const pageQuestions = questions.slice(pageIndex * QUESTIONS_PER_PAGE, (pageIndex + 1) * QUESTIONS_PER_PAGE)
-    const answerUrl = makeAnswerUrl(pageQuestions.map((question) => question.answer), pageIndex + 1, range)
+    const answerUrl = makeAnswerUrl(page.questions.map((question) => question.answer), pageIndex + 1, range, page.sections.length ? 'sequence' : 'grid')
     const qrCanvas = document.createElement('canvas')
     await QRCode.toCanvas(qrCanvas, answerUrl, { errorCorrectionLevel: 'M', margin: 1, width: 340 })
     const qr = await loadImage(qrCanvas.toDataURL())
@@ -137,55 +250,109 @@ async function createWorksheetPdf(questions: Question[], range: Range): Promise<
     context.fillStyle = '#111'
     context.textAlign = 'center'
     context.font = '700 25px "Noto Sans SC", sans-serif'
-    context.fillText(`${range}以内的连加连减混合`, pageWidth / 2, 110)
-    const qrLeft = (200 - 12.35 - 27.8) * pixelsPerMm
-    context.drawImage(qr, qrLeft, 18 * pixelsPerMm, 25 * pixelsPerMm, 25 * pixelsPerMm)
+    const verticalShift = PRINT_VERTICAL_SHIFT_MM * pixelsPerMm
+    context.fillText(page.sections.length ? `${range}以内数学练习卷` : `${range}以内的连加连减混合`, pageWidth / 2, 110 - verticalShift)
+    const qrLeft = (200 - 12.35 - 20 + 5) * pixelsPerMm
+    context.drawImage(qr, qrLeft + pixelsPerMm, (17 - PRINT_VERTICAL_SHIFT_MM) * pixelsPerMm, 18 * pixelsPerMm, 18 * pixelsPerMm)
     context.font = '9.33px "Noto Sans SC", sans-serif'
     context.fillStyle = '#222'
     context.textAlign = 'center'
-    context.fillText('扫码查看答案', qrLeft + 13.9 * pixelsPerMm, 18 * pixelsPerMm + 29 * pixelsPerMm)
+    context.fillText('扫码查看答案', qrLeft + 10 * pixelsPerMm, 145 - verticalShift)
+    context.fillStyle = '#666'
+    context.fillRect(qrLeft, 146 - verticalShift, 20 * pixelsPerMm, 1)
     context.font = '12px "Noto Sans SC", sans-serif'
     context.fillStyle = '#666'
     context.textAlign = 'left'
     const fieldWidth = (123.4 - 3 * 9.9) / 4
     ;['姓名', '日期', '用时', '成绩'].forEach((label, index) => {
-      const x = (29.3 + index * (fieldWidth + 9.9)) * pixelsPerMm
-      context.fillText(label, x, 145)
-      context.fillRect(x + 27, 146, fieldWidth * pixelsPerMm - 27, 1)
+      const x = (29.3 + 5 + index * (fieldWidth + 9.9)) * pixelsPerMm
+      context.fillText(label, x, 145 - verticalShift)
+      context.fillRect(x + 27, 146 - verticalShift, fieldWidth * pixelsPerMm - 27, 1)
     })
 
-    const columnXs = [15.2, 15.2 + 45 + 20, 15.2 + (45 + 20) * 2].map((value) => value * pixelsPerMm)
+    const columnXs = [15.2, 80.2, 145.2].map((value) => (value + 5) * pixelsPerMm)
     const rowHeight = (205 * pixelsPerMm) / QUESTIONS_PER_COLUMN
-    context.fillStyle = '#111'
-    context.font = '400 21.33px "Century Custom", serif'
-    pageQuestions.forEach((question, index) => {
-      const column = Math.floor(index / QUESTIONS_PER_COLUMN)
-      const row = index % QUESTIONS_PER_COLUMN
-      const number = row * 3 + column + 1
-      const y = 49.3 * pixelsPerMm + (row + 0.5) * rowHeight
+    const drawQuestion = (question: Question, column: number, number: number, y: number) => {
+      const questionColumns = page.sections.length
+        ? [10, 71, 132].map((value) => (value + 5) * pixelsPerMm)
+        : columnXs
       context.textAlign = 'right'
       context.font = '10.67px Arial, sans-serif'
-      context.fillStyle = '#f2f2f2'
-      context.fillText(`(${number})`, columnXs[column] + 8.3 * pixelsPerMm, y)
-      context.textAlign = 'left'
-      context.font = '400 21.33px "Century Custom", serif'
       context.fillStyle = '#111'
-      context.fillText(`${question.expression} =`, columnXs[column] + 10 * pixelsPerMm, y)
-    })
+      context.fillText(`${number}.`, questionColumns[column] + 8.3 * pixelsPerMm, y)
+      context.textAlign = 'left'
+      context.fillStyle = '#111'
+      let questionX = questionColumns[column] + 10 * pixelsPerMm
+      if (question.prompt) {
+        context.font = '400 14.67px "Noto Sans SC", sans-serif'
+        context.fillText(question.prompt, questionX, y)
+        questionX += context.measureText(question.prompt).width
+      }
+      context.font = '400 16px "Century Custom", serif'
+      context.fillStyle = '#111'
+      const blankWidth = context.measureText('0').width * 4
+      getQuestionParts(question).forEach((part, index, parts) => {
+        context.fillText(part, questionX, y)
+        questionX += context.measureText(part).width
+        if (index < parts.length - 1) {
+          context.fillText('(', questionX, y)
+          questionX += context.measureText('(').width + blankWidth
+          context.fillText(')', questionX, y)
+          questionX += context.measureText(')').width
+        }
+      })
+    }
+
+    if (page.sections.length) {
+      let currentY = PRINT_CONTENT_TOP_MM
+      let questionNumber = 1
+      page.sections.forEach((section) => {
+        context.textAlign = 'left'
+        context.font = '700 18.67px "Noto Sans SC", sans-serif'
+        context.fillStyle = '#111'
+        context.fillText(section.title, 15 * pixelsPerMm, (currentY + PRINT_SECTION_MARGIN_MM + 4.7) * pixelsPerMm)
+        currentY += PRINT_SECTION_HEADING_MM
+        section.questions.forEach((question, index) => {
+          const column = index % 3
+          const row = Math.floor(index / 3)
+          drawQuestion(question, column, questionNumber, (currentY * pixelsPerMm) + (row + 0.5) * rowHeight)
+          questionNumber += 1
+        })
+        currentY += Math.ceil(section.questions.length / 3) * (205 / QUESTIONS_PER_COLUMN)
+      })
+    } else {
+      const questionsPerColumn = Math.ceil(page.questions.length / 3)
+      page.questions.forEach((question, index) => {
+        const column = Math.floor(index / questionsPerColumn)
+        const row = index % questionsPerColumn
+        drawQuestion(question, column, row * 3 + column + 1, PRINT_CONTENT_TOP_MM * pixelsPerMm + (row + 0.5) * rowHeight)
+      })
+    }
 
     context.textAlign = 'center'
     context.font = '9.33px "Noto Sans SC", sans-serif'
     context.fillStyle = '#777'
-    context.fillText('微信搜索「魔力娃口算」，在线口算学习训练，下载打印', pageWidth / 2, (287 - 12) * pixelsPerMm)
+    const footerY = (287 - 12 + PRINT_ROW_HEIGHT_MM - PRINT_VERTICAL_SHIFT_MM) * pixelsPerMm
+    context.fillText('微信搜索「魔力娃口算」，在线口算学习训练，下载打印', pageWidth / 2, footerY)
     context.textAlign = 'right'
-    context.fillText(`第(${pageIndex + 1})页`, pageWidth - 12 * pixelsPerMm, (287 - 12) * pixelsPerMm)
+    const pageLabel = worksheetCount > 1 ? `第${worksheetNumber}套 · 第${worksheetPageNumber}页` : `第${pageIndex + 1}页`
+    context.fillText(pageLabel, 200 * pixelsPerMm, footerY)
     return toBytes(canvas.toDataURL('image/jpeg', 0.95))
   }))
   return createPdf(images, canvasWidth, canvasHeight)
 }
 
 function AnswerKeyView({ answerKey }: { answerKey: AnswerKey }) {
-  return <main className="answer-key-page"><header><p className="eyebrow">ANSWER KEY</p><h1>{answerKey.range} 以内练习答案</h1><p>第 {answerKey.page} 页 · 共 60 题</p></header><section className="answer-key-grid">{Array.from({ length: 3 }, (_, column) => <div key={column}>{answerKey.answers.slice(column * QUESTIONS_PER_COLUMN, (column + 1) * QUESTIONS_PER_COLUMN).map((answer, index) => <p key={index}><span>第 {index * 3 + column + 1} 题</span><strong>{answer}</strong></p>)}</div>)}</section><a href={window.location.pathname}>返回练习</a></main>
+  const answerPageCount = Math.ceil(answerKey.answers.length / QUESTIONS_PER_PAGE)
+  return <div className="answer-key-pages">{Array.from({ length: answerPageCount }, (_, answerPageIndex) => {
+    const answerOffset = answerPageIndex * QUESTIONS_PER_PAGE
+    const pageAnswers = answerKey.answers.slice(answerOffset, answerOffset + QUESTIONS_PER_PAGE)
+    return <main className="answer-key-page" key={answerPageIndex}>
+      <header><p className="eyebrow">ANSWER KEY</p><h1>{answerKey.range} 以内练习答案</h1><p>第 {answerKey.page} 页 · 共 {answerKey.answers.length} 题 · 本页第 {answerOffset + 1}-{answerOffset + pageAnswers.length} 题</p></header>
+      <section className="answer-key-grid">{Array.from({ length: 3 }, (_, column) => <div key={column}>{answerKey.layout === 'sequence' ? pageAnswers.filter((_, index) => index % 3 === column).map((answer, index) => <p key={index}><span>第 {answerOffset + index * 3 + column + 1} 题</span><strong>{answer}</strong></p>) : pageAnswers.slice(column * QUESTIONS_PER_COLUMN, (column + 1) * QUESTIONS_PER_COLUMN).map((answer, index) => <p key={index}><span>第 {answerOffset + index * 3 + column + 1} 题</span><strong>{answer}</strong></p>)}</div>)}</section>
+      {answerPageIndex === answerPageCount - 1 && <a href={window.location.pathname}>返回练习</a>}
+    </main>
+  })}</div>
 }
 
 function makeQuestions(range: Range, mode: Mode, amount: number, seedOffset = 0): Question[] {
@@ -231,10 +398,123 @@ function makeQuestions(range: Range, mode: Mode, amount: number, seedOffset = 0)
   return items
 }
 
+function randomInt(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min
+}
+
+function makeSectionQuestions(type: Exclude<QuestionType, 'mixed'>, range: Range, amount: number): Question[] {
+  return Array.from({ length: amount }, (_, index) => {
+    let expression: string
+    let answer: number
+    let prompt: string | undefined
+
+    if (type === 'neighbors') {
+      if (index % 2 === 0) {
+        prompt = '按顺序填数：'
+        const variant = randomInt(0, 3)
+        if (variant === 0) {
+          const number = randomInt(2, range)
+          expression = `${number - 2},${ANSWER_BLANK_TOKEN},${number}`
+          answer = number - 1
+        } else if (variant === 1) {
+          const number = randomInt(0, range - 2)
+          expression = `${number},${ANSWER_BLANK_TOKEN},${number + 2}`
+          answer = number + 1
+        } else if (variant === 2) {
+          const number = randomInt(1, range - 1)
+          expression = `${number + 1},${ANSWER_BLANK_TOKEN},${number - 1}`
+          answer = number
+        } else {
+          const number = randomInt(2, range)
+          expression = `${number},${number - 1},${ANSWER_BLANK_TOKEN}`
+          answer = number - 2
+        }
+      } else {
+        const number = randomInt(1, range)
+        expression = ANSWER_BLANK_TOKEN
+        if (Math.random() < 0.5) {
+          prompt = `比${number}小1的数是`
+        } else {
+          prompt = `${number}前面的一个数是`
+        }
+        answer = number - 1
+      }
+    } else if (type === 'equations') {
+      if (Math.random() < 0.5) {
+        const total = randomInt(3, range)
+        const first = randomInt(1, total - 1)
+        const second = total - first
+        const right = randomInt(0, total)
+        expression = `${first}+${second}=${ANSWER_BLANK_TOKEN}+${right}`
+        answer = total - right
+      } else {
+        const first = randomInt(3, range)
+        const difference = randomInt(1, first - 1)
+        const second = first - difference
+        const right = randomInt(0, range - difference)
+        expression = `${first}-${second}=${ANSWER_BLANK_TOKEN}-${right}`
+        answer = difference + right
+      }
+    } else if (type === 'patterns') {
+      const step = randomInt(1, 3) * (Math.random() < 0.5 ? -1 : 1)
+      const start = step > 0 ? randomInt(0, range - 4 * step) : randomInt(4 * -step, range)
+      const values = Array.from({ length: 5 }, (_, index) => start + index * step)
+      expression = `${values[0]},${values[1]},${ANSWER_BLANK_TOKEN},${values[3]},${values[4]}`
+      answer = values[2]
+    } else if (type === 'maximum') {
+      const first = randomInt(0, range - 2)
+      const bound = randomInt(first + 2, range)
+      const inclusive = Math.random() < 0.5
+      expression = `${first}+${ANSWER_BLANK_TOKEN}${inclusive ? '≤' : '<'}${bound}`
+      answer = bound - first - (inclusive ? 0 : 1)
+    } else {
+      if (Math.random() < 0.5) {
+        const first = randomInt(3, range)
+        const bound = randomInt(1, first - 1)
+        expression = `${first}-${ANSWER_BLANK_TOKEN}<${bound}`
+        answer = first - bound + 1
+      } else {
+        const first = randomInt(1, range - 2)
+        const bound = randomInt(first + 2, range)
+        expression = `${first}+${ANSWER_BLANK_TOKEN}>${bound}`
+        answer = bound - first + 1
+      }
+    }
+
+    return { expression, answer, difficulty: '基础巩固', section: type, complete: true, prompt }
+  })
+}
+
+function paginateQuestions(questions: Question[], range: Range): WorksheetPage[] {
+  const hasSections = questions.some((question) => question.section && question.section !== 'mixed')
+  if (!hasSections) return [{ sections: [], questions }]
+
+  const groups: WorksheetSection[] = []
+  questions.forEach((question) => {
+    const type = question.section ?? 'mixed'
+    const title = getSectionTitle(type, range)
+    const previous = groups[groups.length - 1]
+    if (previous?.type === type) previous.questions.push(question)
+    else groups.push({ type, title, questions: [question] })
+  })
+
+  return [{ sections: groups, questions }]
+}
+
+function estimatePageCount(counts: Record<QuestionType, number>): number {
+  const hasCustomSections = QUESTION_TYPES.some(({ id }) => id !== 'mixed' && counts[id] > 0)
+  const totalRows = QUESTION_TYPES.reduce((rows, { id }) => {
+    const count = counts[id]
+    return count > 0 ? rows + (hasCustomSections ? PRINT_SECTION_HEADING_ROWS : 0) + Math.ceil(count / 3) : rows
+  }, 0)
+  return Math.ceil(totalRows / PRINT_CONTENT_ROWS_PER_PAGE)
+}
+
 function App() {
   const [range, setRange] = useState<Range>(20)
   const [mode, setMode] = useState<Mode>('混合运算')
-  const [pageCount, setPageCount] = useState<number>(1)
+  const [questionCounts, setQuestionCounts] = useState<Record<QuestionType, number>>(INITIAL_QUESTION_COUNTS)
+  const [worksheetCount, setWorksheetCount] = useState(5)
   const [activeView, setActiveView] = useState('今日练习')
   const [showGenerator, setShowGenerator] = useState(false)
   const [showAnswerInfo, setShowAnswerInfo] = useState(false)
@@ -242,16 +522,55 @@ function App() {
   const [isSavingPdf, setIsSavingPdf] = useState(false)
   const [generationSeed, setGenerationSeed] = useState(0)
   const practiceRef = useRef<HTMLElement>(null)
-  const [generated, setGenerated] = useState<Question[]>(() => makeQuestions(20, '混合运算', QUESTIONS_PER_PAGE, Date.now()))
+  const previewContainerRef = useRef<HTMLDivElement>(null)
+  const [previewScale, setPreviewScale] = useState(1)
+  const [generatedSets, setGeneratedSets] = useState<Question[][]>(() => [makeQuestions(20, '混合运算', QUESTIONS_PER_PAGE, Date.now())])
   const [answerKey] = useState<AnswerKey | null>(() => readAnswerKey())
 
-  const totalPages = Math.ceil(generated.length / QUESTIONS_PER_PAGE)
+  const generated = generatedSets[0] ?? []
+  const worksheetPages = generatedSets.map((questions) => paginateQuestions(questions, range))
+  let pageIndexOffset = 0
+  const pageEntries: WorksheetPageEntry[] = worksheetPages.flatMap((setPages, worksheetIndex) => {
+    const entries = setPages.map((page, pageNumber) => ({
+      page,
+      pageIndex: pageIndexOffset + pageNumber,
+      worksheetNumber: worksheetIndex + 1,
+      worksheetPageNumber: pageNumber + 1,
+    }))
+    pageIndexOffset += setPages.length
+    return entries
+  })
+  const pages = pageEntries.map(({ page }) => page)
+  const totalPages = pageEntries.length
+  const totalQuestionCount = generatedSets.reduce((total, questions) => total + questions.length, 0)
+  const selectedQuestionCount = Object.values(questionCounts).reduce((total, count) => total + count, 0)
+  const selectedPageCount = estimatePageCount(questionCounts)
+  const isCustomWorksheet = generated.some((question) => question.section && question.section !== 'mixed')
+
+  const setQuestionCount = (type: QuestionType, count: number) => {
+    const normalizedCount = Number.isFinite(count) ? Math.trunc(count) : 0
+    setQuestionCounts((current) => ({ ...current, [type]: Math.max(0, Math.min(MAX_QUESTIONS, normalizedCount)) }))
+  }
+
+  const updateWorksheetCount = (count: number) => {
+    const normalizedCount = Number.isFinite(count) ? Math.trunc(count) : 1
+    setWorksheetCount(Math.max(1, Math.min(MAX_WORKSHEETS, normalizedCount)))
+  }
 
   const generate = () => {
-    const nextSeed = generationSeed + 1
-    setGenerationSeed(nextSeed)
-    setGenerated(makeQuestions(range, mode, pageCount * QUESTIONS_PER_PAGE, nextSeed))
+    const worksheets = Array.from({ length: worksheetCount }, (_, worksheetIndex) => {
+      const seed = generationSeed + worksheetIndex + 1
+      return QUESTION_TYPES.flatMap(({ id }) => {
+        const count = questionCounts[id]
+        if (count === 0) return []
+        if (id === 'mixed') return makeQuestions(range, mode, count, seed).map((question) => ({ ...question, section: id }))
+        return makeSectionQuestions(id, range, count)
+      })
+    })
+    setGenerationSeed(generationSeed + worksheetCount)
+    setGeneratedSets(worksheets)
     setShowGenerator(false)
+    setShowOnlinePractice(true)
     setActiveView('今日练习')
   }
 
@@ -259,12 +578,25 @@ function App() {
 
   useEffect(() => {
     if (showOnlinePractice) practiceRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [showOnlinePractice, generated])
+
+  useEffect(() => {
+    if (!showOnlinePractice) return
+    const updatePreviewScale = () => {
+      const container = previewContainerRef.current
+      const containerWidth = container?.clientWidth ?? PREVIEW_PAGE_WIDTH_PX
+      const pageWidth = container?.querySelector<HTMLElement>('.worksheet-preview-page')?.offsetWidth ?? PREVIEW_PAGE_WIDTH_PX
+      setPreviewScale(Math.min(1, containerWidth / pageWidth))
+    }
+    updatePreviewScale()
+    window.addEventListener('resize', updatePreviewScale)
+    return () => window.removeEventListener('resize', updatePreviewScale)
   }, [showOnlinePractice])
 
   const savePdf = async () => {
     setIsSavingPdf(true)
     try {
-      const blob = await createWorksheetPdf(generated, range)
+      const blob = await createWorksheetPdf(pageEntries, range, generatedSets.length)
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
@@ -299,20 +631,20 @@ function App() {
 
         {activeView === '今日练习' && <>
           <section className="hero-grid">
-            <article className="focus-card"><div className="card-kicker"><span className="status-dot" />今日练习</div><h2>{range} 以内{mode}</h2><p>每页 60 题，共 {totalPages} 页，生成后即可在线练习。</p><div className="progress-line"><span style={{ width: '100%' }} /></div><div className="card-footer"><span>已生成 {generated.length} 题</span><button onClick={viewPractice}>在线查看题目 <ArrowRight size={15} /></button></div></article>
-            <article className="score-card"><div className="score-top"><div><span className="muted-label">本次练习</span><strong>{generated.length}<small>题</small></strong></div><div className="score-ring"><Target size={20} /></div></div><div className="mini-stats"><span><Clock3 size={14} />共 {totalPages} 页</span><span><Check size={14} />每页 60 题</span></div></article>
+            <article className="focus-card"><div className="card-kicker"><span className="status-dot" />今日练习</div><h2>{isCustomWorksheet ? `${range} 以内自选题型` : `${range} 以内${mode}`}</h2><p>每套 {generated.length} 题，共 {generatedSets.length} 套、{totalQuestionCount} 题，排版为 {totalPages} 页。</p><div className="progress-line"><span style={{ width: '100%' }} /></div><div className="card-footer"><span>已生成 {generatedSets.length} 套试卷</span><button onClick={viewPractice}>在线查看题目 <ArrowRight size={15} /></button></div></article>
+            <article className="score-card"><div className="score-top"><div><span className="muted-label">本次试卷</span><strong>{generatedSets.length}<small>套</small></strong></div><div className="score-ring"><Target size={20} /></div></div><div className="mini-stats"><span><Clock3 size={14} />共 {totalPages} 页</span><span><Check size={14} />每套 {generated.length} 题</span></div></article>
           </section>
 
           <section className="section-heading"><div><p className="eyebrow">QUICK ACTIONS</p><h2>想做什么？</h2></div><button className="text-button" onClick={() => setShowGenerator(true)}>更多设置 <ArrowRight size={15} /></button></section>
           <section className="action-grid">
-            <button className="action-card mint" onClick={() => setShowGenerator(true)}><div className="action-icon"><Sparkles size={22} /></div><div><strong>自动出题</strong><span>按范围和页数定制练习</span></div><ArrowRight size={18} /></button>
+            <button className="action-card mint" onClick={() => setShowGenerator(true)}><div className="action-icon"><Sparkles size={22} /></div><div><strong>自动出题</strong><span>选择题型和数量组卷</span></div><ArrowRight size={18} /></button>
             <button className="action-card peach" onClick={() => setShowAnswerInfo(true)}><div className="action-icon"><Check size={22} /></div><div><strong>扫码看答案</strong><span>微信或支付宝扫描试卷右上角二维码</span></div><ArrowRight size={18} /></button>
             <button className="action-card blue" onClick={savePdf} disabled={isSavingPdf}><div className="action-icon"><Download size={22} /></div><div><strong>{isSavingPdf ? '正在保存' : '保存 PDF'}</strong><span>直接另存为 PDF 文件</span></div><ArrowRight size={18} /></button>
           </section>
 
           {showOnlinePractice && <section ref={practiceRef} className="online-practice" aria-label="在线题目">
-            <div className="section-heading"><div><p className="eyebrow">ONLINE PRACTICE</p><h2>在线查看题目</h2></div><span className="practice-meta">共 {generated.length} 题</span></div>
-            <div className="question-grid">{generated.map((question, index) => <article className="question-tile" key={`${question.expression}-${index}`}><div className="question-head"><span>第 {index + 1} 题</span><small>{question.difficulty}</small></div><strong>{question.expression} =</strong></article>)}</div>
+            <div className="section-heading"><div><p className="eyebrow">ONLINE PRACTICE</p><h2>在线查看题目</h2></div><span className="practice-meta">{generatedSets.length} 套 · 共 {totalQuestionCount} 题</span></div>
+            <div className="worksheet-preview-list" ref={previewContainerRef}>{pageEntries.map(({ page, pageIndex, worksheetNumber, worksheetPageNumber }) => <div className="worksheet-preview-viewport" key={pageIndex} style={{ height: `${PREVIEW_PAGE_HEIGHT_PX * previewScale}px` }}><WorksheetPageView page={page} pageIndex={pageIndex} range={range} previewScale={previewScale} worksheetNumber={worksheetNumber} worksheetPageNumber={worksheetPageNumber} worksheetCount={generatedSets.length} /></div>)}</div>
           </section>}
 
         </>}
@@ -323,14 +655,30 @@ function App() {
       </main>
 
       <section className="print-pages" aria-label="打印练习纸">
-        {Array.from({ length: totalPages }, (_, pageIndex) => {
-          const pageQuestions = generated.slice(pageIndex * QUESTIONS_PER_PAGE, (pageIndex + 1) * QUESTIONS_PER_PAGE)
-          const answerUrl = makeAnswerUrl(pageQuestions.map((question) => question.answer), pageIndex + 1, range)
-          return <article className="print-page" key={pageIndex}><div className="print-qr"><AnswerQr url={answerUrl} /><span>扫码查看答案</span></div><header className="print-header"><h1>{range}以内的连加连减混合</h1><p><span className="print-field">姓名<i /></span><span className="print-field">日期<i /></span><span className="print-field">用时<i /></span><span className="print-field">成绩<i /></span></p></header><div className="print-columns">{Array.from({ length: 3 }, (_, columnIndex) => <div className="print-column" key={columnIndex}>{pageQuestions.slice(columnIndex * QUESTIONS_PER_COLUMN, (columnIndex + 1) * QUESTIONS_PER_COLUMN).map((question, index) => <div key={`${question.expression}-${columnIndex}-${index}`}><small>({index * 3 + columnIndex + 1})</small><strong>{question.expression} =</strong><em /></div>)}</div>)}</div><footer><span>微信搜索「魔力娃口算」，在线口算学习训练，下载打印</span><strong>第({pageIndex + 1})页</strong></footer></article>
-        })}
+        {pageEntries.map(({ page, pageIndex, worksheetNumber, worksheetPageNumber }) => <WorksheetPageView page={page} pageIndex={pageIndex} range={range} worksheetNumber={worksheetNumber} worksheetPageNumber={worksheetPageNumber} worksheetCount={generatedSets.length} key={pageIndex} />)}
       </section>
 
-      {showGenerator && <div className="modal-backdrop" onClick={() => setShowGenerator(false)}><section className="modal" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setShowGenerator(false)}><X size={19} /></button><p className="eyebrow">MAKE A NEW SET</p><h2>生成一套新练习</h2><p className="modal-intro">每页固定 60 题，生成后可通过右上角按钮保存为 PDF。</p><label>数字范围<div className="segmented">{([20, 50, 100] as Range[]).map((item) => <button className={range === item ? 'selected' : ''} key={item} onClick={() => setRange(item)}>{item} 以内</button>)}</div></label><label>练习模式<div className="select-field"><select value={mode} onChange={(event) => setMode(event.target.value as Mode)}><option>混合运算</option><option>加法强化</option><option>减法强化</option></select><ChevronDown size={16} /></div></label><label>练习页数<div className="segmented">{PAGE_OPTIONS.map((item) => <button className={pageCount === item ? 'selected' : ''} key={item} onClick={() => setPageCount(item)}>{item} 页 · {item * QUESTIONS_PER_PAGE} 题</button>)}</div></label><button className="primary-button full" onClick={generate}><Sparkles size={17} />生成并开始</button></section></div>}
+      {showGenerator && (
+        <div className="modal-backdrop" onClick={() => setShowGenerator(false)}>
+          <section className="modal generator-modal" onClick={(event) => event.stopPropagation()}>
+            <button className="modal-close" onClick={() => setShowGenerator(false)}><X size={19} /></button>
+            <p className="eyebrow">MAKE A NEW SET</p>
+            <h2>选择题型，组合试卷</h2>
+            <p className="modal-intro">勾选题型并设置题量；调整页边距，让每套试卷完整排在一页内。</p>
+            <label>每次生成套数<div className="select-field"><input type="number" min="1" max={MAX_WORKSHEETS} step="1" value={worksheetCount} aria-label="每次生成套数" onChange={(event) => updateWorksheetCount(Number(event.target.value))} /></div></label>
+            <label>数字范围<div className="segmented">{([20, 50, 100] as Range[]).map((item) => <button className={range === item ? 'selected' : ''} key={item} onClick={() => setRange(item)}>{item} 以内</button>)}</div></label>
+            <div className="question-type-list" role="group" aria-label="题型和数量">
+              {QUESTION_TYPES.map(({ id, defaultCount }) => {
+                const title = getQuestionTypeTitle(id, range)
+                return <div className="question-type-row" key={id}><label><input type="checkbox" checked={questionCounts[id] > 0} onChange={(event) => setQuestionCount(id, event.target.checked ? (questionCounts[id] || defaultCount || 10) : 0)} /><span>{title}</span></label><input type="number" min="0" max={MAX_QUESTIONS} step="1" value={questionCounts[id]} aria-label={`${title}题量`} onChange={(event) => setQuestionCount(id, event.target.value === '' ? 0 : Number(event.target.value))} /><span>题</span></div>
+              })}
+            </div>
+            {questionCounts.mixed > 0 && <label>连加连减模式<div className="select-field"><select value={mode} onChange={(event) => setMode(event.target.value as Mode)}><option>混合运算</option><option>加法强化</option><option>减法强化</option></select><ChevronDown size={16} /></div></label>}
+            <p className={`selected-question-count${selectedQuestionCount === 0 || selectedQuestionCount > MAX_QUESTIONS || selectedPageCount > 1 ? ' invalid' : ''}`}>{selectedQuestionCount === 0 ? '请至少选择一种题型并设置题量。' : selectedQuestionCount > MAX_QUESTIONS ? `每套总题量不能超过 ${MAX_QUESTIONS} 题。` : selectedPageCount > 1 ? `当前题量无法完整排在一页内（预计每套 ${selectedPageCount} 页），请减少题量。` : `${worksheetCount} 套 × 每套 ${selectedQuestionCount} 题，共 ${selectedQuestionCount * worksheetCount} 题，预计 ${selectedPageCount * worksheetCount} 页。`}</p>
+            <button className="primary-button full" disabled={selectedQuestionCount === 0 || selectedQuestionCount > MAX_QUESTIONS || selectedPageCount > 1} onClick={generate}><Sparkles size={17} />生成并开始</button>
+          </section>
+        </div>
+      )}
       {showAnswerInfo && <div className="modal-backdrop" onClick={() => setShowAnswerInfo(false)}><section className="modal answer-info-modal" onClick={(event) => event.stopPropagation()}><button className="modal-close" onClick={() => setShowAnswerInfo(false)}><X size={19} /></button><p className="eyebrow">ANSWER GUIDE</p><h2>扫码查看答案</h2><p className="modal-intro">打印或保存练习纸后，请使用微信或支付宝扫描试卷右上角的二维码。打开答案页后，可以对照题目自主批改。</p><button className="primary-button full" onClick={() => setShowAnswerInfo(false)}>知道了</button></section></div>}
     </div>
   )
