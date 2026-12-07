@@ -63,6 +63,11 @@ const SECTION_NUMERALS: Record<QuestionType, string> = {
 const INITIAL_QUESTION_COUNTS = Object.fromEntries(QUESTION_TYPES.map(({ id, defaultCount }) => [id, defaultCount])) as Record<QuestionType, number>
 const MAX_QUESTIONS = 600
 const MAX_WORKSHEETS = 10
+const MAX_QUESTION_GENERATION_ATTEMPTS = 1000
+
+function getQuestionKey(question: Question): string {
+  return `${question.prompt ?? ''}\u0000${question.expression}`
+}
 
 function getQuestionTypeTitle(type: QuestionType, range: Range): string {
   const title = QUESTION_TYPES.find((item) => item.id === type)?.title ?? ''
@@ -355,17 +360,18 @@ function AnswerKeyView({ answerKey }: { answerKey: AnswerKey }) {
   })}</div>
 }
 
-function makeQuestions(range: Range, mode: Mode, amount: number, seedOffset = 0): Question[] {
+function makeQuestions(range: Range, mode: Mode, amount: number, seedOffset = 0, usedQuestions = new Set<string>()): Question[] {
   const items: Question[] = []
-  let pageExpressions = new Set<string>()
 
   for (let index = 0; index < amount; index += 1) {
     const pageIndex = Math.floor(index / QUESTIONS_PER_PAGE)
-    if (index % QUESTIONS_PER_PAGE === 0) pageExpressions = new Set<string>()
 
     let attempt = 0
     let question: Question
     do {
+      if (attempt >= MAX_QUESTION_GENERATION_ATTEMPTS) {
+        throw new Error('无法生成足够的不重复题目，请减少题量。')
+      }
       const seed = Math.floor(Math.random() * 1_000_000_000) + index * 37 + pageIndex * 104729 + attempt * 7919 + range * 11 + mode.length * 7 + seedOffset * 104729
       const consecutiveSubtraction = mode === '减法强化' || (mode === '混合运算' && Math.random() < 0.5)
 
@@ -389,9 +395,9 @@ function makeQuestions(range: Range, mode: Mode, amount: number, seedOffset = 0)
         }
       }
       attempt += 1
-    } while (pageExpressions.has(question.expression))
+    } while (usedQuestions.has(getQuestionKey(question)))
 
-    pageExpressions.add(question.expression)
+    usedQuestions.add(getQuestionKey(question))
     items.push(question)
   }
 
@@ -402,86 +408,101 @@ function randomInt(min: number, max: number): number {
   return Math.floor(Math.random() * (max - min + 1)) + min
 }
 
-function makeSectionQuestions(type: Exclude<QuestionType, 'mixed'>, range: Range, amount: number): Question[] {
-  return Array.from({ length: amount }, (_, index) => {
-    let expression: string
-    let answer: number
-    let prompt: string | undefined
+function makeSectionQuestion(type: Exclude<QuestionType, 'mixed'>, range: Range, index: number): Question {
+  let expression: string
+  let answer: number
+  let prompt: string | undefined
 
-    if (type === 'neighbors') {
-      if (index % 2 === 0) {
-        prompt = '按顺序填数：'
-        const variant = randomInt(0, 3)
-        if (variant === 0) {
-          const number = randomInt(2, range)
-          expression = `${number - 2},${ANSWER_BLANK_TOKEN},${number}`
-          answer = number - 1
-        } else if (variant === 1) {
-          const number = randomInt(0, range - 2)
-          expression = `${number},${ANSWER_BLANK_TOKEN},${number + 2}`
-          answer = number + 1
-        } else if (variant === 2) {
-          const number = randomInt(1, range - 1)
-          expression = `${number + 1},${ANSWER_BLANK_TOKEN},${number - 1}`
-          answer = number
-        } else {
-          const number = randomInt(2, range)
-          expression = `${number},${number - 1},${ANSWER_BLANK_TOKEN}`
-          answer = number - 2
-        }
-      } else {
-        const number = randomInt(1, range)
-        expression = ANSWER_BLANK_TOKEN
-        if (Math.random() < 0.5) {
-          prompt = `比${number}小1的数是`
-        } else {
-          prompt = `${number}前面的一个数是`
-        }
+  if (type === 'neighbors') {
+    if (index % 2 === 0) {
+      prompt = '按顺序填数：'
+      const variant = randomInt(0, 3)
+      if (variant === 0) {
+        const number = randomInt(2, range)
+        expression = `${number - 2},${ANSWER_BLANK_TOKEN},${number}`
         answer = number - 1
-      }
-    } else if (type === 'equations') {
-      if (Math.random() < 0.5) {
-        const total = randomInt(3, range)
-        const first = randomInt(1, total - 1)
-        const second = total - first
-        const right = randomInt(0, total)
-        expression = `${first}+${second}=${ANSWER_BLANK_TOKEN}+${right}`
-        answer = total - right
+      } else if (variant === 1) {
+        const number = randomInt(0, range - 2)
+        expression = `${number},${ANSWER_BLANK_TOKEN},${number + 2}`
+        answer = number + 1
+      } else if (variant === 2) {
+        const number = randomInt(1, range - 1)
+        expression = `${number + 1},${ANSWER_BLANK_TOKEN},${number - 1}`
+        answer = number
       } else {
-        const first = randomInt(3, range)
-        const difference = randomInt(1, first - 1)
-        const second = first - difference
-        const right = randomInt(0, range - difference)
-        expression = `${first}-${second}=${ANSWER_BLANK_TOKEN}-${right}`
-        answer = difference + right
+        const number = randomInt(2, range)
+        expression = `${number},${number - 1},${ANSWER_BLANK_TOKEN}`
+        answer = number - 2
       }
-    } else if (type === 'patterns') {
-      const step = randomInt(1, 3) * (Math.random() < 0.5 ? -1 : 1)
-      const start = step > 0 ? randomInt(0, range - 4 * step) : randomInt(4 * -step, range)
-      const values = Array.from({ length: 5 }, (_, index) => start + index * step)
-      expression = `${values[0]},${values[1]},${ANSWER_BLANK_TOKEN},${values[3]},${values[4]}`
-      answer = values[2]
-    } else if (type === 'maximum') {
-      const first = randomInt(0, range - 2)
-      const bound = randomInt(first + 2, range)
-      const inclusive = Math.random() < 0.5
-      expression = `${first}+${ANSWER_BLANK_TOKEN}${inclusive ? '≤' : '<'}${bound}`
-      answer = bound - first - (inclusive ? 0 : 1)
     } else {
+      const number = randomInt(1, range)
+      expression = ANSWER_BLANK_TOKEN
       if (Math.random() < 0.5) {
-        const first = randomInt(3, range)
-        const bound = randomInt(1, first - 1)
-        expression = `${first}-${ANSWER_BLANK_TOKEN}<${bound}`
-        answer = first - bound + 1
+        prompt = `比${number}小1的数是`
       } else {
-        const first = randomInt(1, range - 2)
-        const bound = randomInt(first + 2, range)
-        expression = `${first}+${ANSWER_BLANK_TOKEN}>${bound}`
-        answer = bound - first + 1
+        prompt = `${number}前面的一个数是`
+      }
+      answer = number - 1
+    }
+  } else if (type === 'equations') {
+    if (Math.random() < 0.5) {
+      const total = randomInt(4, range)
+      const first = randomInt(1, total - 1)
+      const second = total - first
+      let right = randomInt(1, total - 1)
+      answer = total - right
+      while ((first === answer && second === right) || (first === right && second === answer)) {
+        right = right === total - 1 ? 1 : right + 1
+        answer = total - right
+      }
+      expression = `${first}+${second}=${ANSWER_BLANK_TOKEN}+${right}`
+    } else {
+      const first = randomInt(3, range - 1)
+      const difference = randomInt(1, first - 1)
+      const second = first - difference
+      let right = randomInt(1, range - difference)
+      while (right === second) right = right === range - difference ? 1 : right + 1
+      expression = `${first}-${second}=${ANSWER_BLANK_TOKEN}-${right}`
+      answer = difference + right
+    }
+  } else if (type === 'patterns') {
+    const step = randomInt(1, 3) * (Math.random() < 0.5 ? -1 : 1)
+    const start = step > 0 ? randomInt(0, range - 4 * step) : randomInt(4 * -step, range)
+    const values = Array.from({ length: 5 }, (_, index) => start + index * step)
+    expression = `${values[0]},${values[1]},${ANSWER_BLANK_TOKEN},${values[3]},${values[4]}`
+    answer = values[2]
+  } else if (type === 'maximum') {
+    const first = randomInt(0, range - 2)
+    const bound = randomInt(first + 2, range)
+    expression = `${first}+${ANSWER_BLANK_TOKEN}<${bound}`
+    answer = bound - first - 1
+  } else if (Math.random() < 0.5) {
+    const first = randomInt(3, range)
+    const bound = randomInt(1, first - 1)
+    expression = `${first}-${ANSWER_BLANK_TOKEN}<${bound}`
+    answer = first - bound + 1
+  } else {
+    const first = randomInt(1, range - 2)
+    const bound = randomInt(first + 2, range)
+    expression = `${first}+${ANSWER_BLANK_TOKEN}>${bound}`
+    answer = bound - first + 1
+  }
+
+  return { expression, answer, difficulty: '基础巩固', section: type, complete: true, prompt }
+}
+
+function makeSectionQuestions(type: Exclude<QuestionType, 'mixed'>, range: Range, amount: number, usedQuestions = new Set<string>()): Question[] {
+  return Array.from({ length: amount }, (_, index) => {
+    for (let attempt = 0; attempt < MAX_QUESTION_GENERATION_ATTEMPTS; attempt += 1) {
+      const question = makeSectionQuestion(type, range, index)
+      const key = getQuestionKey(question)
+      if (!usedQuestions.has(key)) {
+        usedQuestions.add(key)
+        return question
       }
     }
 
-    return { expression, answer, difficulty: '基础巩固', section: type, complete: true, prompt }
+    throw new Error('无法生成足够的不重复题目，请减少题量。')
   })
 }
 
@@ -558,13 +579,14 @@ function App() {
   }
 
   const generate = () => {
+    const usedQuestions = new Set<string>()
     const worksheets = Array.from({ length: worksheetCount }, (_, worksheetIndex) => {
       const seed = generationSeed + worksheetIndex + 1
       return QUESTION_TYPES.flatMap(({ id }) => {
         const count = questionCounts[id]
         if (count === 0) return []
-        if (id === 'mixed') return makeQuestions(range, mode, count, seed).map((question) => ({ ...question, section: id }))
-        return makeSectionQuestions(id, range, count)
+        if (id === 'mixed') return makeQuestions(range, mode, count, seed, usedQuestions).map((question) => ({ ...question, section: id }))
+        return makeSectionQuestions(id, range, count, usedQuestions)
       })
     })
     setGenerationSeed(generationSeed + worksheetCount)
