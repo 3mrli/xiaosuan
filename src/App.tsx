@@ -3,6 +3,7 @@ import QRCode from 'qrcode'
 import {
   ArrowRight,
   BarChart3,
+  Box,
   Check,
   ChevronDown,
   CircleHelp,
@@ -360,6 +361,178 @@ function AnswerKeyView({ answerKey }: { answerKey: AnswerKey }) {
   })}</div>
 }
 
+function SmallCounter({ onClose }: { onClose: () => void }) {
+  const [tens, setTens] = useState(0)
+  const [ones, setOnes] = useState(0)
+  const total = tens * 10 + ones
+
+  const addBead = (place: 'tens' | 'ones') => {
+    if (place === 'tens') setTens((current) => Math.min(9, current + 1))
+    else setOnes((current) => Math.min(9, current + 1))
+  }
+
+  const removeOne = () => {
+    if (ones > 0) setOnes((current) => current - 1)
+    else if (tens > 0) setTens((current) => current - 1)
+  }
+
+  const clear = () => {
+    setTens(0)
+    setOnes(0)
+  }
+
+  return (
+    <section className="counter-card" aria-label="小小计数器">
+      <div className="counter-card-heading"><div><p className="eyebrow">PLACE VALUE</p><h3>小小计数器</h3></div><button className="counter-close" onClick={onClose}>收起</button></div>
+      <p className="counter-subtitle">点一下柱子，就加一颗珠子。</p>
+      <div className="counter-total"><span>这个数是</span><strong>{total}</strong></div>
+      <div className="counter-board">
+        {([{ key: 'tens', label: '十位', value: tens }, { key: 'ones', label: '个位', value: ones }] as const).map(({ key, label, value }) => (
+          <div className={`counter-place counter-${key}`} key={key}>
+            <button className={`counter-rod${value === 0 ? ' empty' : ''}`} onClick={() => addBead(key)} aria-label={`${label}加一颗珠子`}>
+              <span className="counter-rod-line" />
+              <span className="counter-beads">{Array.from({ length: value }, (_, index) => <span className="counter-bead" key={index} style={{ bottom: `${index * 24}px` }} />)}</span>
+              {value === 0 && <span className="counter-hint">点我<br />加珠子</span>}
+            </button>
+            <strong className="counter-digit">{value}</strong>
+            <span className="counter-place-name">{label}</span>
+          </div>
+        ))}
+      </div>
+      <div className="counter-controls">
+        <button className="counter-button ghost" onClick={removeOne}>减一颗</button>
+        <button className="counter-button" onClick={clear}>全部清零</button>
+      </div>
+    </section>
+  )
+}
+
+function SolidShapePanel({ onClose }: { onClose: () => void }) {
+  const [cubeSize, setCubeSize] = useState<2 | 3 | 4>(3)
+  const [rotation, setRotation] = useState({ x: -24, y: 35 })
+  const [buildMode, setBuildMode] = useState(false)
+  const [filledCubes, setFilledCubes] = useState(() => new Set(Array.from({ length: 27 }, (_, index) => index.toString())))
+  const dragRef = useRef<{ pointerX: number; pointerY: number; rotationX: number; rotationY: number } | null>(null)
+  const dragMovedRef = useRef(false)
+  const unitSize = 34
+  const center = (cubeSize - 1) / 2
+  const cubes = Array.from({ length: cubeSize ** 3 }, (_, index) => {
+    const x = index % cubeSize
+    const y = Math.floor(index / cubeSize) % cubeSize
+    const z = Math.floor(index / (cubeSize * cubeSize))
+    return { x, y, z, key: `${x}-${y}-${z}`, index }
+  })
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId)
+    dragMovedRef.current = false
+    dragRef.current = { pointerX: event.clientX, pointerY: event.clientY, rotationX: rotation.x, rotationY: rotation.y }
+  }
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return
+    event.preventDefault()
+    const drag = dragRef.current
+    if (Math.abs(event.clientX - drag.pointerX) > 4 || Math.abs(event.clientY - drag.pointerY) > 4) dragMovedRef.current = true
+    setRotation({
+      x: Math.max(-80, Math.min(80, drag.rotationX - (event.clientY - drag.pointerY) * 0.45)),
+      y: drag.rotationY + (event.clientX - drag.pointerX) * 0.45,
+    })
+  }
+
+  const stopDragging = () => {
+    dragRef.current = null
+  }
+
+  const toggleCube = (index: number) => {
+    if (!buildMode || dragMovedRef.current) return
+    setFilledCubes((current) => {
+      const next = new Set(current)
+      if (next.has(index.toString())) next.delete(index.toString())
+      else next.add(index.toString())
+      return next
+    })
+  }
+
+  const handleStageClick = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (!buildMode || dragMovedRef.current || !(event.target instanceof HTMLElement)) return
+    const cube = event.target.closest<HTMLElement>('[data-cube-index]')
+    if (cube) toggleCube(Number(cube.dataset.cubeIndex))
+  }
+
+  const handleCubeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>, index: number) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault()
+      toggleCube(index)
+    }
+  }
+
+  const changeCubeSize = (size: 2 | 3 | 4) => {
+    setCubeSize(size)
+    setFilledCubes(new Set(Array.from({ length: size ** 3 }, (_, index) => index.toString())))
+  }
+
+  return (
+    <section className="solid-shape-panel" aria-label="立体图形搭建">
+      <div className="section-heading solid-shape-heading">
+        <div><p className="eyebrow">SOLID SHAPE LAB</p><h2>小正方体搭建大正方体</h2><p>拖动图形，观察它的 360° 立体结构。</p></div>
+        <button className="text-button" onClick={onClose}><X size={15} />关闭</button>
+      </div>
+      <div className="solid-shape-toolbar">
+        <span>选择大正方体边长</span>
+        <div className="segmented solid-size-options" role="group" aria-label="大正方体边长">
+          {[2, 3, 4].map((size) => <button className={cubeSize === size ? 'selected' : ''} key={size} onClick={() => changeCubeSize(size as 2 | 3 | 4)}>{size} × {size} × {size}</button>)}
+        </div>
+        <button className={`build-mode-button${buildMode ? ' active' : ''}`} onClick={() => setBuildMode((current) => !current)}><Box size={14} />{buildMode ? '退出自由搭建' : '进入自由搭建'}</button>
+      </div>
+      <div className="solid-shape-content">
+        <div
+          className="cube-stage"
+          role="img"
+          aria-label={`${cubeSize}乘${cubeSize}乘${cubeSize}的大正方体，由${cubeSize ** 3}个小正方体组成，可拖拽旋转`}
+          onClick={handleStageClick}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={stopDragging}
+          onPointerCancel={stopDragging}
+        >
+          <div className="cube-model" style={{ transform: `rotateX(${rotation.x}deg) rotateY(${rotation.y}deg)` }}>
+            {cubes.map(({ x, y, z, key, index }) => {
+              const filled = filledCubes.has(index.toString())
+              return <div
+                className={`unit-cube${filled ? '' : ' empty'}`}
+                key={key}
+                data-cube-index={index}
+                role={buildMode ? 'button' : undefined}
+                tabIndex={buildMode ? 0 : -1}
+                aria-label={buildMode ? `${filled ? '移除' : '添加'}第 ${index + 1} 个小正方体` : undefined}
+                onKeyDown={(event) => handleCubeKeyDown(event, index)}
+                style={{ transform: `translate3d(${(x - center) * unitSize}px, ${(y - center) * unitSize}px, ${(z - center) * unitSize}px)` }}
+              >
+                <span className={`cube-face cube-face-front${filled ? '' : ' cube-face-empty'}`} />
+                <span className={`cube-face cube-face-back${filled ? '' : ' cube-face-empty'}`} />
+                <span className={`cube-face cube-face-right${filled ? '' : ' cube-face-empty'}`} />
+                <span className={`cube-face cube-face-left${filled ? '' : ' cube-face-empty'}`} />
+                <span className={`cube-face cube-face-top${filled ? '' : ' cube-face-empty'}`} />
+                <span className={`cube-face cube-face-bottom${filled ? '' : ' cube-face-empty'}`} />
+              </div>
+            })}
+          </div>
+          <span className="cube-stage-hint">{buildMode ? '点击添加/移除 · 拖拽旋转' : '拖拽旋转'}</span>
+        </div>
+        <aside className="solid-shape-details">
+          <p className="eyebrow">BUILDING CARD</p>
+          <h3>{cubeSize} × {cubeSize} × {cubeSize}</h3>
+          <p>每一层有 {cubeSize} × {cubeSize} 个位置，当前已搭建 {filledCubes.size} 个小正方体。</p>
+          <div className="solid-shape-fact"><strong>{filledCubes.size}</strong><span>个小正方体</span></div>
+          <div className="solid-shape-fact"><strong>{cubeSize}</strong><span>层</span></div>
+          <button className="secondary-button full" onClick={() => setRotation({ x: -24, y: 35 })}>恢复视角</button>
+        </aside>
+      </div>
+    </section>
+  )
+}
+
 function makeQuestions(range: Range, mode: Mode, amount: number, seedOffset = 0, usedQuestions = new Set<string>()): Question[] {
   const items: Question[] = []
 
@@ -539,6 +712,8 @@ function App() {
   const [activeView, setActiveView] = useState('今日练习')
   const [showGenerator, setShowGenerator] = useState(false)
   const [showAnswerInfo, setShowAnswerInfo] = useState(false)
+  const [showSolidShape, setShowSolidShape] = useState(false)
+  const [showCounter, setShowCounter] = useState(false)
   const [showOnlinePractice, setShowOnlinePractice] = useState(false)
   const [isSavingPdf, setIsSavingPdf] = useState(false)
   const [generationSeed, setGenerationSeed] = useState(0)
@@ -657,13 +832,25 @@ function App() {
             <article className="score-card"><div className="score-top"><div><span className="muted-label">本次试卷</span><strong>{generatedSets.length}<small>套</small></strong></div><div className="score-ring"><Target size={20} /></div></div><div className="mini-stats"><span><Clock3 size={14} />共 {totalPages} 页</span><span><Check size={14} />每套 {generated.length} 题</span></div></article>
           </section>
 
-          <section className="section-heading"><div><p className="eyebrow">QUICK ACTIONS</p><h2>想做什么？</h2></div><button className="text-button" onClick={() => setShowGenerator(true)}>更多设置 <ArrowRight size={15} /></button></section>
-          <section className="action-grid">
-            <button className="action-card mint" onClick={() => setShowGenerator(true)}><div className="action-icon"><Sparkles size={22} /></div><div><strong>自动出题</strong><span>选择题型和数量组卷</span></div><ArrowRight size={18} /></button>
-            <button className="action-card peach" onClick={() => setShowAnswerInfo(true)}><div className="action-icon"><Check size={22} /></div><div><strong>扫码看答案</strong><span>微信或支付宝扫描试卷右上角二维码</span></div><ArrowRight size={18} /></button>
-            <button className="action-card blue" onClick={savePdf} disabled={isSavingPdf}><div className="action-icon"><Download size={22} /></div><div><strong>{isSavingPdf ? '正在保存' : '保存 PDF'}</strong><span>直接另存为 PDF 文件</span></div><ArrowRight size={18} /></button>
-          </section>
-
+          <div className="quick-actions-layout">
+            <section className="quick-actions-column">
+              <section className="section-heading"><div><p className="eyebrow">QUICK ACTIONS</p><h2>想做什么？</h2></div><button className="text-button" onClick={() => setShowGenerator(true)}>更多设置 <ArrowRight size={15} /></button></section>
+              <div className="action-grid">
+                <button className="action-card mint" onClick={() => setShowGenerator(true)}><div className="action-icon"><Sparkles size={22} /></div><div><strong>自动出题</strong><span>选择题型和数量组卷</span></div><ArrowRight size={18} /></button>
+                <button className="action-card peach" onClick={() => setShowAnswerInfo(true)}><div className="action-icon"><Check size={22} /></div><div><strong>扫码看答案</strong><span>微信或支付宝扫描试卷右上角二维码</span></div><ArrowRight size={18} /></button>
+                <button className="action-card blue" onClick={savePdf} disabled={isSavingPdf}><div className="action-icon"><Download size={22} /></div><div><strong>{isSavingPdf ? '正在保存' : '保存 PDF'}</strong><span>直接另存为 PDF 文件</span></div><ArrowRight size={18} /></button>
+              </div>
+            </section>
+            <section className="assistant-column">
+              <section className="section-heading assistant-heading"><div><p className="eyebrow">MATH ASSISTANT</p><h2>数学小助手</h2></div></section>
+              <div className="action-grid assistant-tools-grid">
+                {!showSolidShape && <button className="assistant-card" onClick={() => setShowSolidShape(true)}><div className="action-icon"><Box size={22} /></div><div><strong>立体图形</strong><span>搭建大正方体并拖拽旋转</span></div><ArrowRight size={18} /></button>}
+                {!showCounter && <button className="assistant-card counter-launch" onClick={() => setShowCounter(true)}><div className="action-icon"><Target size={22} /></div><div><strong>小小计数器</strong><span>练习十位和个位，点珠子数一数</span></div><ArrowRight size={18} /></button>}
+              </div>
+              {showSolidShape && <SolidShapePanel onClose={() => setShowSolidShape(false)} />}
+              {showCounter && <SmallCounter onClose={() => setShowCounter(false)} />}
+            </section>
+          </div>
           {showOnlinePractice && <section ref={practiceRef} className="online-practice" aria-label="在线题目">
             <div className="section-heading"><div><p className="eyebrow">ONLINE PRACTICE</p><h2>在线查看题目</h2></div><span className="practice-meta">{generatedSets.length} 套 · 共 {totalQuestionCount} 题</span></div>
             <div className="worksheet-preview-list" ref={previewContainerRef}>{pageEntries.map(({ page, pageIndex, worksheetNumber, worksheetPageNumber }) => <div className="worksheet-preview-viewport" key={pageIndex} style={{ height: `${PREVIEW_PAGE_HEIGHT_PX * previewScale}px` }}><WorksheetPageView page={page} pageIndex={pageIndex} range={range} previewScale={previewScale} worksheetNumber={worksheetNumber} worksheetPageNumber={worksheetPageNumber} worksheetCount={generatedSets.length} /></div>)}</div>
